@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from flax import nnx
+from scipy.special import softmax
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 
 from wtabfm.data.synthetic import SyntheticTask
-from wtabfm.estimators import WeightedTabFMClassifier
 from wtabfm.model import WeightedTabFM
+from wtabfm.preprocessing import WeightedPreprocessingPipeline
+from wtabfm.weights import effective_weights_from_log, process_weights
 
 
 def weighted_accuracy(
@@ -139,6 +144,29 @@ def _aggregate_dicts(items: List[Dict[str, float]]) -> Dict[str, float]:
   return out
 
 
+def _round_up(n: int, multiple: int) -> int:
+  m = max(int(multiple), 1)
+  return ((n - 1) // m + 1) * m
+
+
+def _compute_suite_pad_shape(
+    suite: Dict[str, List[SyntheticTask]],
+    pad_multiple: int,
+    max_query_chunk: int = 512,
+) -> tuple[int, int]:
+  """Compute a single static ``(T_pad, H_pad)`` covering all tasks in ``suite``."""
+  max_t = 1
+  max_h = 1
+  for tasks in suite.values():
+    for task in tasks:
+      n_ctx = len(task.X_ctx)
+      n_q = min(len(task.X_qry), max_query_chunk)
+      n_o = min(len(task.X_oracle), max_query_chunk) if task.X_oracle is not None else 0
+      max_t = max(max_t, n_ctx + n_q, n_ctx + n_o)
+      max_h = max(max_h, task.X_ctx.shape[1])
+  return _round_up(max_t, pad_multiple), max_h
+
+
 def evaluate_model_on_suite(
     model: WeightedTabFM,
     suite: Dict[str, List[SyntheticTask]],
@@ -147,32 +175,135 @@ def evaluate_model_on_suite(
     weight_quantile: Optional[float] = 0.8,
     weighted_preprocessing: bool = True,
     pad_multiple: int = 128,
+    softmax_temperature: float = 0.9,
 ) -> Dict[str, Dict[str, float]]:
-  """Evaluate a ``WeightedTabFM`` on a suite of ``SyntheticTask`` grouped by mechanism."""
+  """Evaluate a ``WeightedTabFM`` on a suite using a single static-shape JIT graph."""
+  if not suite or all(len(v) == 0 for v in suite.values()):
+    return {m: {} for m in suite}
+
+  T_pad, H_pad = _compute_suite_pad_shape(suite, pad_multiple)
+  graphdef, state = nnx.split(model)
+  temp = max(float(softmax_temperature), 1e-6)
+
+  @jax.jit
+  def _fwd_weighted(st, X, y, train_size, d, log_w, valid_mask):
+    m = nnx.merge(graphdef, st, copy=True)
+    return m(
+        X,
+        y,
+        train_size=train_size,
+        d=d,
+        sample_log_weights=log_w,
+        sample_valid_mask=valid_mask,
+    )
+
+  @jax.jit
+  def _fwd_unweighted(st, X, y, train_size, d):
+    m = nnx.merge(graphdef, st, copy=True)
+    return m(
+        X,
+        y,
+        train_size=train_size,
+        d=d,
+    )
+
+  def _predict_chunks(
+      X_ctx_p: np.ndarray,
+      y_ctx_enc: np.ndarray,
+      log_w: Optional[np.ndarray],
+      valid_mask: Optional[np.ndarray],
+      X_eval_p: np.ndarray,
+      n_classes: int,
+  ) -> np.ndarray:
+    n_train = len(X_ctx_p)
+    d_val = X_ctx_p.shape[1]
+    eff_chunk = max(T_pad - n_train, 1)
+    chunks = []
+    for start in range(0, len(X_eval_p), eff_chunk):
+      chunk = X_eval_p[start : start + eff_chunk]
+      n_q = len(chunk)
+      T_full = n_train + n_q
+      # Fallback only if a task alone exceeds T_pad (should not happen).
+      cur_T = T_pad if T_full <= T_pad else _round_up(T_full, pad_multiple)
+
+      X_cat = np.full((1, cur_T, H_pad), -100.0, dtype=np.float32)
+      X_cat[0, :n_train, :d_val] = X_ctx_p
+      X_cat[0, n_train:T_full, :d_val] = chunk
+
+      y_cat = np.full((1, cur_T), -100.0, dtype=np.float32)
+      y_cat[0, :n_train] = y_ctx_enc.astype(np.float32)
+
+      ts_arr = jnp.asarray([n_train], dtype=jnp.int32)
+      d_arr = jnp.asarray([d_val], dtype=jnp.int32)
+
+      if log_w is not None and valid_mask is not None:
+        lw_pad = np.zeros((1, cur_T), dtype=np.float32)
+        lw_pad[0, :n_train] = log_w
+        vm_pad = np.zeros((1, cur_T), dtype=np.bool_)
+        vm_pad[0, :n_train] = valid_mask
+        logits = _fwd_weighted(
+            state,
+            jnp.asarray(X_cat),
+            jnp.asarray(y_cat),
+            ts_arr,
+            d_arr,
+            jnp.asarray(lw_pad),
+            jnp.asarray(vm_pad),
+        )
+      else:
+        logits = _fwd_unweighted(
+            state,
+            jnp.asarray(X_cat),
+            jnp.asarray(y_cat),
+            ts_arr,
+            d_arr,
+        )
+
+      q_logits = np.asarray(
+          jax.device_get(logits[0, n_train:T_full, :n_classes]),
+          dtype=np.float64,
+      )
+      chunks.append(softmax(q_logits / temp, axis=-1))
+    return np.concatenate(chunks, axis=0)
+
   results: Dict[str, Dict[str, float]] = {}
   for mech, tasks in suite.items():
     qry_scores: List[Dict[str, float]] = []
     oracle_scores: List[Dict[str, float]] = []
     for task in tasks:
-      clf = WeightedTabFMClassifier(
-          model=model,
-          weight_quantile=weight_quantile,
-          use_weights=use_weights,
-          weighted_preprocessing=weighted_preprocessing,
-          pad_multiple=pad_multiple,
-      )
-      clf.fit(task.X_ctx, task.y_ctx, sample_weight=task.w_ctx)
+      classes = np.unique(task.y_ctx)
+      n_cls = len(classes)
+      y_enc = np.searchsorted(classes, task.y_ctx).astype(np.int32)
 
-      q_probs = clf.predict_proba(task.X_qry)
-      # Map probs onto 0..task.n_classes-1 defensively.
+      if use_weights:
+        log_w, valid_mask = process_weights(task.w_ctx, weight_quantile=weight_quantile)
+        eff_w = effective_weights_from_log(log_w, valid_mask)
+      else:
+        log_w = None
+        valid_mask = None
+        eff_w = None
+
+      prep = WeightedPreprocessingPipeline()
+      prep.fit(task.X_ctx, sample_weight=eff_w if (weighted_preprocessing and eff_w is not None) else None)
+      X_ctx_p = prep.transform(task.X_ctx)
+      X_qry_p = prep.transform(task.X_qry)
+
+      if n_cls == 1:
+        q_probs = np.ones((len(task.X_qry), 1), dtype=np.float64)
+      else:
+        q_probs = _predict_chunks(X_ctx_p, y_enc, log_w, valid_mask, X_qry_p, n_cls)
       q_full = np.zeros((len(task.X_qry), task.n_classes), dtype=np.float64)
-      q_full[:, clf.classes_] = q_probs
+      q_full[:, classes] = q_probs
       qry_scores.append(_score_predictions(task.y_qry, q_full, task.w_qry))
 
       if task.X_oracle is not None and task.y_oracle is not None:
-        o_probs = clf.predict_proba(task.X_oracle)
+        X_o_p = prep.transform(task.X_oracle)
+        if n_cls == 1:
+          o_probs = np.ones((len(task.X_oracle), 1), dtype=np.float64)
+        else:
+          o_probs = _predict_chunks(X_ctx_p, y_enc, log_w, valid_mask, X_o_p, n_cls)
         o_full = np.zeros((len(task.X_oracle), task.n_classes), dtype=np.float64)
-        o_full[:, clf.classes_] = o_probs
+        o_full[:, classes] = o_probs
         oracle_scores.append(_score_predictions(task.y_oracle, o_full, None))
 
     agg_q = {f"qry_{k}": v for k, v in _aggregate_dicts(qry_scores).items()}

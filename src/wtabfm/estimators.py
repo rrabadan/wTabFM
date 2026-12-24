@@ -7,6 +7,7 @@ from typing import Optional
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax import nnx
 from scipy.special import softmax
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.utils.validation import check_is_fitted
@@ -23,6 +24,11 @@ def _to_2d_float(X) -> np.ndarray:
   if arr.ndim != 2:
     raise ValueError(f"X must be 2-D (n_rows, n_features), got shape {arr.shape}.")
   return arr
+
+
+def _round_up(n: int, multiple: int) -> int:
+  m = max(int(multiple), 1)
+  return ((n - 1) // m + 1) * m
 
 
 class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
@@ -45,6 +51,10 @@ class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
       Number of query rows scored per forward pass.
   pad_multiple : int, default=128
       Pad total sequence length ``T`` to a multiple of this value (matches TabFM).
+  pad_rows_to : int or None, default=None
+      Optional static total sequence length ``T`` for XLA compilation reuse.
+  pad_features_to : int or None, default=None
+      Optional static feature count ``H`` for XLA compilation reuse.
   """
 
   def __init__(
@@ -56,6 +66,8 @@ class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
       softmax_temperature: float = 0.9,
       query_chunk_size: int = 1024,
       pad_multiple: int = 128,
+      pad_rows_to: Optional[int] = None,
+      pad_features_to: Optional[int] = None,
   ):
     self.model = model
     self.weight_quantile = weight_quantile
@@ -64,6 +76,41 @@ class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
     self.softmax_temperature = softmax_temperature
     self.query_chunk_size = query_chunk_size
     self.pad_multiple = pad_multiple
+    self.pad_rows_to = pad_rows_to
+    self.pad_features_to = pad_features_to
+
+  def _ensure_jit_fns(self):
+    model_id = id(self.model)
+    if getattr(self, "_jit_model_id_", None) == model_id:
+      return
+    graphdef, state = nnx.split(self.model)
+
+    @jax.jit
+    def _fwd_weighted(st, X, y, train_size, d, log_w, valid_mask):
+      m = nnx.merge(graphdef, st, copy=True)
+      return m(
+          X,
+          y,
+          train_size=train_size,
+          d=d,
+          sample_log_weights=log_w,
+          sample_valid_mask=valid_mask,
+      )
+
+    @jax.jit
+    def _fwd_unweighted(st, X, y, train_size, d):
+      m = nnx.merge(graphdef, st, copy=True)
+      return m(
+          X,
+          y,
+          train_size=train_size,
+          d=d,
+      )
+
+    self._jit_model_id_ = model_id
+    self._jit_state_ = state
+    self._jit_fwd_weighted_ = _fwd_weighted
+    self._jit_fwd_unweighted_ = _fwd_unweighted
 
   def fit(
       self,
@@ -125,22 +172,30 @@ class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
     if self.n_classes_ == 1:
       return np.ones((len(X_q), 1), dtype=np.float32)
 
+    self._ensure_jit_fns()
+
     X_q_proc = self.preprocessor_.transform(X_q)
     n_train = len(self.X_train_)
     d_val = self.n_features_in_
-    probs_chunks = []
+    H_pad = max(d_val, int(self.pad_features_to)) if self.pad_features_to is not None else d_val
 
-    for start in range(0, len(X_q_proc), self.query_chunk_size):
-      chunk = X_q_proc[start : start + self.query_chunk_size]
+    eff_chunk = self.query_chunk_size
+    if self.pad_rows_to is not None and int(self.pad_rows_to) > n_train:
+      eff_chunk = min(eff_chunk, int(self.pad_rows_to) - n_train)
+
+    probs_chunks = []
+    temp = max(float(self.softmax_temperature), 1e-6)
+
+    for start in range(0, len(X_q_proc), eff_chunk):
+      chunk = X_q_proc[start : start + eff_chunk]
       n_q = len(chunk)
       T_full = n_train + n_q
-      pad_mult = max(int(self.pad_multiple), 1)
-      pad_len = ((T_full - 1) // pad_mult + 1) * pad_mult - T_full
-      T_pad = T_full + pad_len
+      T_target = max(T_full, int(self.pad_rows_to)) if self.pad_rows_to is not None else T_full
+      T_pad = _round_up(T_target, self.pad_multiple)
 
-      X_cat = np.full((1, T_pad, d_val), -100.0, dtype=np.float32)
-      X_cat[0, :n_train, :] = self.X_train_
-      X_cat[0, n_train:T_full, :] = chunk
+      X_cat = np.full((1, T_pad, H_pad), -100.0, dtype=np.float32)
+      X_cat[0, :n_train, :d_val] = self.X_train_
+      X_cat[0, n_train:T_full, :d_val] = chunk
 
       y_cat = np.full((1, T_pad), -100.0, dtype=np.float32)
       y_cat[0, :n_train] = self.y_train_.astype(np.float32)
@@ -153,29 +208,28 @@ class WeightedTabFMClassifier(ClassifierMixin, BaseEstimator):
         lw_pad[0, :n_train] = self.log_weights_
         vm_pad = np.zeros((1, T_pad), dtype=np.bool_)
         vm_pad[0, :n_train] = self.valid_mask_
-        logits = self.model(
+        logits = self._jit_fwd_weighted_(
+            self._jit_state_,
             jnp.asarray(X_cat),
             jnp.asarray(y_cat),
-            train_size=train_size,
-            d=d_arr,
-            sample_log_weights=jnp.asarray(lw_pad),
-            sample_valid_mask=jnp.asarray(vm_pad),
-            num_classes=self.n_classes_,
+            train_size,
+            d_arr,
+            jnp.asarray(lw_pad),
+            jnp.asarray(vm_pad),
         )
       else:
-        logits = self.model(
+        logits = self._jit_fwd_unweighted_(
+            self._jit_state_,
             jnp.asarray(X_cat),
             jnp.asarray(y_cat),
-            train_size=train_size,
-            d=d_arr,
-            num_classes=self.n_classes_,
+            train_size,
+            d_arr,
         )
 
       q_logits = np.asarray(
           jax.device_get(logits[0, n_train:T_full, : self.n_classes_]),
           dtype=np.float64,
       )
-      temp = max(float(self.softmax_temperature), 1e-6)
       probs_chunks.append(softmax(q_logits / temp, axis=-1).astype(np.float32))
 
     return np.concatenate(probs_chunks, axis=0)
