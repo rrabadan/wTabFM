@@ -50,6 +50,7 @@ def _build_tiny_model(compute_dtype: str, weight_col_attention: bool) -> Weighte
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--mode", choices=["full", "lora"], default="full")
+  parser.add_argument("--optimizer", choices=["adamw", "adafactor"], default="adamw")
   parser.add_argument("--num-steps", type=int, default=800)
   parser.add_argument("--effective-batch-size", type=int, default=16)
   parser.add_argument("--micro-batch-size", type=int, default=2)
@@ -80,9 +81,9 @@ def main() -> None:
 
   if args.tiny_smoke:
     dtype_str = "float32"
-    model = _build_tiny_model(dtype_str, args.weight_col_attention)
     cfg = TrainConfig(
         mode=args.mode,
+        optimizer=args.optimizer,
         num_steps=min(args.num_steps, 4),
         effective_batch_size=4,
         micro_batch_size=2,
@@ -109,16 +110,12 @@ def main() -> None:
         save_dir=args.save_dir,
         seed=args.seed,
     )
+    _, history = train(_build_tiny_model(dtype_str, args.weight_col_attention), cfg)
   else:
     dtype = jnp.bfloat16 if args.compute_dtype == "bfloat16" else jnp.float32
-    model = load_pretrained_tabfm(
-        checkpoint_path=args.checkpoint_path,
-        model_id=args.model_id,
-        weight_col_attention=args.weight_col_attention,
-        dtype=dtype,
-    )
     cfg = TrainConfig(
         mode=args.mode,
+        optimizer=args.optimizer,
         num_steps=args.num_steps,
         effective_batch_size=args.effective_batch_size,
         micro_batch_size=args.micro_batch_size,
@@ -139,8 +136,15 @@ def main() -> None:
         save_dir=args.save_dir,
         seed=args.seed,
     )
-
-  _, history = train(model, cfg)
+    _, history = train(
+        load_pretrained_tabfm(
+            checkpoint_path=args.checkpoint_path,
+            model_id=args.model_id,
+            weight_col_attention=args.weight_col_attention,
+            dtype=dtype,
+        ),
+        cfg,
+    )
   out_dir = Path(cfg.save_dir)
   out_dir.mkdir(parents=True, exist_ok=True)
   with open(out_dir / "history.json", "w", encoding="utf-8") as f:

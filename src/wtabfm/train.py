@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
@@ -50,6 +51,7 @@ def _resolve_dtype(name: str):
 @dataclasses.dataclass
 class TrainConfig:
   mode: Literal["full", "lora"] = "full"
+  optimizer: Literal["adamw", "adafactor"] = "adamw"
   num_steps: int = 800
   effective_batch_size: int = 16
   micro_batch_size: int = 2
@@ -153,15 +155,27 @@ def train(
       lambda x: x.astype(compute_dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
       non_trainable_state,
   )
+  del model, trainable_state, non_trainable_state
 
   schedule = _build_lr_schedule(config)
+  if config.optimizer == "adamw":
+    opt_impl = optax.adamw(
+        learning_rate=schedule,
+        weight_decay=config.weight_decay,
+        mu_dtype=mu_dtype,
+    )
+  elif config.optimizer == "adafactor":
+    opt_impl = optax.adafactor(
+        learning_rate=schedule,
+        weight_decay_rate=config.weight_decay,
+    )
+  else:
+    raise ValueError(
+        f"Unsupported optimizer {config.optimizer!r}; expected 'adamw' or 'adafactor'."
+    )
   optimizer = optax.chain(
       optax.clip_by_global_norm(config.grad_clip_norm),
-      optax.adamw(
-          learning_rate=schedule,
-          weight_decay=config.weight_decay,
-          mu_dtype=mu_dtype,
-      ),
+      opt_impl,
   )
   opt_state = optimizer.init(master_params)
 
@@ -184,22 +198,24 @@ def train(
 
   grad_fn = jax.value_and_grad(_loss_fn, argnums=0, has_aux=True)
 
-  @jax.jit
-  def _microbatch_step(master_p, frozen_p, batch):
+  @functools.partial(jax.jit, donate_argnums=(2,))
+  def _microbatch_accum_step(master_p, frozen_p, accum_g, batch):
     compute_p = jax.tree.map(
         lambda x: x.astype(compute_dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
         master_p,
     )
     (loss, metrics), grads = grad_fn(compute_p, frozen_p, batch)
-    grads_f32 = jax.tree.map(
-        lambda g: g.astype(jnp.float32) if jnp.issubdtype(g.dtype, jnp.floating) else g,
-        grads,
-    )
-    return loss, metrics, grads_f32
+    new_accum_g = jax.tree.map(lambda a, g: a + g, accum_g, grads)
+    return loss, metrics, new_accum_g
 
-  @jax.jit
-  def _apply_accumulated_grads(master_p, o_state, accum_grads):
-    avg_grads = jax.tree.map(lambda g: g / float(grad_accum_steps), accum_grads)
+  @functools.partial(jax.jit, donate_argnums=(0, 1))
+  def _apply_accumulated_grads(master_p, o_state, accum_g):
+    avg_grads = jax.tree.map(
+        lambda g: (g.astype(jnp.float32) / float(grad_accum_steps))
+        if jnp.issubdtype(g.dtype, jnp.floating)
+        else g,
+        accum_g,
+    )
     grad_norm = optax.tree.norm(avg_grads)
     updates, new_o_state = optimizer.update(avg_grads, o_state, master_p)
     new_master_p = optax.apply_updates(master_p, updates)
@@ -242,9 +258,36 @@ def train(
 
   history: List[Dict[str, Any]] = []
   t0 = time.time()
+  ema_loss: Optional[float] = None
+
+  if config.val_every > 0 and val_suite is not None:
+    updated_compute = jax.tree.map(
+        lambda x: x.astype(compute_dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+        master_params,
+    )
+    eval_model = nnx.merge(graphdef, updated_compute, compute_non_trainable, copy=True)
+    val0 = evaluate_model_on_suite(
+        eval_model,
+        val_suite,
+        use_weights=True,
+        weight_quantile=config.weight_quantile,
+        weighted_preprocessing=config.weighted_preprocessing,
+        pad_multiple=config.pad_multiple,
+    )
+    del eval_model, updated_compute
+    summary0 = ", ".join(
+        f"{m}: acc={v['oracle_acc']:.3f} ll={v['oracle_log_loss']:.3f}"
+        for m, v in val0.items()
+    )
+    print(f"  [val @ 0] {summary0}")
 
   for step in range(1, config.num_steps + 1):
-    accum_grads = None
+    accum_grads = jax.tree.map(
+        lambda x: jnp.zeros(x.shape, dtype=compute_dtype)
+        if jnp.issubdtype(x.dtype, jnp.floating)
+        else jnp.zeros_like(x),
+        master_params,
+    )
     step_loss = 0.0
     step_acc = 0.0
 
@@ -259,24 +302,23 @@ def train(
           weighted_preprocessing=config.weighted_preprocessing,
       )
       batch_jax = {k: jnp.asarray(v) for k, v in batch_np.items()}
-      loss, metrics, grads = _microbatch_step(
-          master_params, compute_non_trainable, batch_jax
+      loss, metrics, accum_grads = _microbatch_accum_step(
+          master_params, compute_non_trainable, accum_grads, batch_jax
       )
       step_loss += float(loss)
       step_acc += float(metrics["weighted_acc"])
-      if accum_grads is None:
-        accum_grads = grads
-      else:
-        accum_grads = jax.tree.map(lambda a, b: a + b, accum_grads, grads)
 
     master_params, opt_state, grad_norm = _apply_accumulated_grads(
         master_params, opt_state, accum_grads
     )
+    del accum_grads
     step_loss /= grad_accum_steps
     step_acc /= grad_accum_steps
+    ema_loss = step_loss if ema_loss is None else (0.9 * ema_loss + 0.1 * step_loss)
     entry: Dict[str, Any] = {
         "step": step,
         "loss": step_loss,
+        "ema_loss": ema_loss,
         "weighted_acc": step_acc,
         "grad_norm": float(grad_norm),
         "elapsed_s": time.time() - t0,
@@ -288,6 +330,7 @@ def train(
       print(
           f"[step {step:4d}/{config.num_steps}] "
           f"loss={entry['loss']:.4f} "
+          f"ema={entry['ema_loss']:.4f} "
           f"w_acc={entry['weighted_acc']:.4f} "
           f"gnorm={entry['grad_norm']:.3f} "
           f"elapsed={entry['elapsed_s']:.1f}s"
@@ -309,6 +352,7 @@ def train(
           weighted_preprocessing=config.weighted_preprocessing,
           pad_multiple=config.pad_multiple,
       )
+      del eval_model, updated_compute
       entry["val"] = val_metrics
       summary = ", ".join(
           f"{m}: acc={v['oracle_acc']:.3f} ll={v['oracle_log_loss']:.3f}"
