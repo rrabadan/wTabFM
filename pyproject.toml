@@ -1,0 +1,44 @@
+[project]
+name = "wtabfm"
+version = "0.1.0"
+description = "Adapting Google TabFM (JAX/Flax NNX) to handle sample weights for classification, following WeightedPFN (arXiv:2611.29789)."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "absl-py",
+    "chex",
+    "einops",
+    "flax>=0.12.7,<0.13",
+    "huggingface-hub",
+    "jax>=0.10.1,<0.11",
+    "jaxlib>=0.10.1,<0.11",
+    "jaxtyping<0.3",
+    "numpy",
+    "optax>=0.2.8,<0.3",
+    "orbax-checkpoint>=0.12.0,<0.13",
+    "pandas",
+    "scikit-learn>=1.6",
+    "scipy",
+    "tabfm[jax] @ git+https://github.com/google-research/tabfm.git",
+    "typeguard<3",
+]
+
+[project.optional-dependencies]
+cuda = ["jax[cuda12]"]
+tpu = ["jax[tpu]"]
+dev = ["pytest", "nbformat"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wtabfm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
