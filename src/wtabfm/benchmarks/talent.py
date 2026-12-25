@@ -15,6 +15,7 @@ Replicates Section 4.3 / Table 3 of WeightedPFN (arXiv:2611.29789):
 from __future__ import annotations
 
 import time
+import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import jax
@@ -321,7 +322,7 @@ def build_missing_data_tasks_for_dataset(
     raise ValueError(f"Dataset {name!r} has too few samples per class for CV.")
 
   skf = StratifiedKFold(n_splits=eff_folds, shuffle=True, random_state=seed)
-  rng = np.random.default_rng(seed + abs(hash(name)) % 100_000)
+  rng = np.random.default_rng(seed + zlib.crc32(name.encode("utf-8")) % 100_000)
   out: Dict[str, List[Tuple[str, SyntheticTask]]] = {m: [] for m in mechanisms}
 
   for tr_idx, va_idx in skf.split(X_df, y_arr):

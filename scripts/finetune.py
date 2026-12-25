@@ -63,6 +63,10 @@ def main() -> None:
   parser.add_argument("--weight-col-attention", action=argparse.BooleanOptionalAction, default=True)
   parser.add_argument("--weight-quantile", type=float, default=0.8, help="Set <=0 to disable capping.")
   parser.add_argument("--hep-weight-mix", type=float, default=0.0)
+  parser.add_argument("--min-rows", type=int, default=128)
+  parser.add_argument("--max-rows", type=int, default=1024)
+  parser.add_argument("--min-features", type=int, default=4)
+  parser.add_argument("--max-features", type=int, default=16)
   parser.add_argument("--lora-rank", type=int, default=16)
   parser.add_argument("--lora-alpha", type=float, default=32.0)
   parser.add_argument("--checkpoint-path", type=str, default=None, help="Local pretrained TabFM checkpoint.")
@@ -76,6 +80,12 @@ def main() -> None:
   args = parser.parse_args()
 
   print("JAX devices:", jax.devices())
+  if args.min_rows <= 0 or args.min_rows > args.max_rows:
+    raise ValueError(f"Expected 0 < min_rows <= max_rows, got {args.min_rows}..{args.max_rows}.")
+  if args.min_features <= 0 or args.min_features > args.max_features:
+    raise ValueError(
+        f"Expected 0 < min_features <= max_features, got {args.min_features}..{args.max_features}."
+    )
   wq = None if args.weight_quantile <= 0 else args.weight_quantile
   lr = args.lr if args.lr is not None else (1e-5 if args.mode == "full" else 1e-4)
 
@@ -99,7 +109,7 @@ def main() -> None:
         min_rows=48,
         max_rows=128,
         min_features=4,
-        max_features=6,
+        max_features=min(args.max_features, 8),
         max_classes=4,
         pad_multiple=64,
         lora_rank=4,
@@ -128,6 +138,10 @@ def main() -> None:
         weight_col_attention=args.weight_col_attention,
         weight_quantile=wq,
         hep_weight_mix=args.hep_weight_mix,
+        min_rows=args.min_rows,
+        max_rows=args.max_rows,
+        min_features=args.min_features,
+        max_features=args.max_features,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         log_every=args.log_every,
