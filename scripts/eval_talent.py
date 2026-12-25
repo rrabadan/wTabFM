@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 from flax import nnx
 from huggingface_hub import snapshot_download
@@ -19,7 +21,7 @@ from wtabfm.benchmarks.talent import (
     load_openml_datasets,
     load_sklearn_builtin_datasets,
 )
-from wtabfm.checkpoint import load_checkpoint, load_pretrained_tabfm
+from wtabfm.checkpoint import create_tabfm_v1_model, load_checkpoint, load_pretrained_tabfm
 from wtabfm.model import WeightedTabFM
 
 
@@ -115,30 +117,64 @@ def main() -> None:
         seed=args.seed,
     )
     dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
+    report = {}
+
+    # Phase A: evaluate pretrained TabFM, then free GPU memory before loading fine-tuned.
+    print("Evaluating pretrained TabFM...")
     pretrained = load_pretrained_tabfm(
         checkpoint_path=args.pretrained_path,
         model_id=args.model_id,
         weight_col_attention=args.weight_col_attention,
         dtype=dtype,
     )
+    report.update(
+        evaluate_talent_benchmark(
+            suite,
+            pretrained_model=pretrained,
+            finetuned_model=None,
+            weight_quantile=wq,
+            pad_multiple=128,
+            include_baselines=False,
+        )
+    )
+    del pretrained
+    gc.collect()
+    jax.clear_caches()
+
+    # Phase B: restore fine-tuned checkpoint directly without loading pretrained twice.
     ft_dir = _resolve_finetuned_dir(args.checkpoint, args.checkpoint_hf)
-    finetuned = None
     if ft_dir is not None:
-      finetuned = load_pretrained_tabfm(
-          checkpoint_path=args.pretrained_path,
-          model_id=args.model_id,
+      print(f"Evaluating fine-tuned checkpoint from {ft_dir}...")
+      finetuned = create_tabfm_v1_model(
           weight_col_attention=args.weight_col_attention,
           dtype=dtype,
       )
       finetuned = load_checkpoint(finetuned, ft_dir)
+      report.update(
+          evaluate_talent_benchmark(
+              suite,
+              pretrained_model=None,
+              finetuned_model=finetuned,
+              weight_quantile=wq,
+              pad_multiple=128,
+              include_baselines=False,
+          )
+      )
+      del finetuned
+      gc.collect()
+      jax.clear_caches()
 
-    report = evaluate_talent_benchmark(
-        suite,
-        pretrained_model=pretrained,
-        finetuned_model=finetuned,
-        weight_quantile=wq,
-        pad_multiple=128,
-        include_baselines=True,
+    # Phase C: sklearn baselines.
+    print("Evaluating sklearn baselines...")
+    report.update(
+        evaluate_talent_benchmark(
+            suite,
+            pretrained_model=None,
+            finetuned_model=None,
+            weight_quantile=wq,
+            pad_multiple=128,
+            include_baselines=True,
+        )
     )
 
   print(format_talent_table(report))
