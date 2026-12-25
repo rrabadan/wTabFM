@@ -107,7 +107,7 @@ def main() -> None:
     datasets = load_openml_datasets(max_datasets=args.n_datasets, max_classes=10)
     if not datasets:
       raise RuntimeError("No OpenML datasets could be loaded.")
-    print(f"Loaded {len(datasets)} datasets: {[d[0] for d in datasets]}")
+    print(f"Loaded {len(datasets)} datasets: {[d[0] for d in datasets]}", flush=True)
     suite = build_talent_suite(
         datasets,
         n_folds=args.n_folds,
@@ -120,7 +120,7 @@ def main() -> None:
     report = {}
 
     # Phase A: evaluate pretrained TabFM, then free GPU memory before loading fine-tuned.
-    print("Evaluating pretrained TabFM...")
+    print("Evaluating pretrained TabFM...", flush=True)
     pretrained = load_pretrained_tabfm(
         checkpoint_path=args.pretrained_path,
         model_id=args.model_id,
@@ -135,6 +135,7 @@ def main() -> None:
             weight_quantile=wq,
             pad_multiple=128,
             include_baselines=False,
+            verbose=True,
         )
     )
     del pretrained
@@ -144,7 +145,7 @@ def main() -> None:
     # Phase B: restore fine-tuned checkpoint directly without loading pretrained twice.
     ft_dir = _resolve_finetuned_dir(args.checkpoint, args.checkpoint_hf)
     if ft_dir is not None:
-      print(f"Evaluating fine-tuned checkpoint from {ft_dir}...")
+      print(f"Evaluating fine-tuned checkpoint from {ft_dir}...", flush=True)
       finetuned = create_tabfm_v1_model(
           weight_col_attention=args.weight_col_attention,
           dtype=dtype,
@@ -158,6 +159,7 @@ def main() -> None:
               weight_quantile=wq,
               pad_multiple=128,
               include_baselines=False,
+              verbose=True,
           )
       )
       del finetuned
@@ -165,7 +167,7 @@ def main() -> None:
       jax.clear_caches()
 
     # Phase C: sklearn baselines.
-    print("Evaluating sklearn baselines...")
+    print("Evaluating sklearn baselines...", flush=True)
     report.update(
         evaluate_talent_benchmark(
             suite,
@@ -183,7 +185,7 @@ def main() -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
       json.dump(report, f, indent=2)
-    print(f"Saved TALENT benchmark results to {out_path}")
+    print(f"Saved TALENT benchmark results to {out_path}", flush=True)
 
 
 if __name__ == "__main__":

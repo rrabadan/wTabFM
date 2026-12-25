@@ -14,6 +14,7 @@ Replicates Section 4.3 / Table 3 of WeightedPFN (arXiv:2611.29789):
 
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import jax
@@ -460,6 +461,8 @@ def _eval_tabfm_variant(
     weighted_preprocessing: bool,
     pad_multiple: int,
     softmax_temperature: float = 0.9,
+    label: str = "tabfm",
+    verbose: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
   T_pad, H_pad = _compute_static_pad(suite, pad_multiple)
   graphdef, state = nnx.split(model)
@@ -475,8 +478,12 @@ def _eval_tabfm_variant(
     m = nnx.merge(graphdef, st, copy=True)
     return m(X, y, train_size=ts, d=d)
 
+  if verbose:
+    print(f"[{label}] starting (pad T={T_pad}, H={H_pad})...", flush=True)
+
   out: Dict[str, Dict[str, Any]] = {}
   for mech, entries in suite.items():
+    t0 = time.perf_counter()
     records: List[Tuple[str, float, float, float]] = []
     for ds_name, task in entries:
       classes = np.unique(task.y_ctx)
@@ -538,7 +545,14 @@ def _eval_tabfm_variant(
           weighted_log_loss(task.y_qry, probs_full, None),
           weighted_roc_auc(task.y_qry, probs_full, None),
       ))
-    out[mech] = _aggregate_by_dataset(records)
+    res = _aggregate_by_dataset(records)
+    out[mech] = res
+    if verbose:
+      print(
+          f"[{label}] {mech:6s}: acc={100.0 * res['acc_mean']:.2f} ± {100.0 * res['acc_std']:.2f}%  "
+          f"ll={res['ll_mean']:.3f}  ({time.perf_counter() - t0:.1f}s)",
+          flush=True,
+      )
   return out
 
 
@@ -587,6 +601,7 @@ def evaluate_talent_benchmark(
     weighted_preprocessing: bool = True,
     pad_multiple: int = 128,
     include_baselines: bool = True,
+    verbose: bool = False,
 ) -> Dict[str, Dict[str, Dict[str, Any]]]:
   """Run the WeightedPFN Table-3 style 2x2 ablation on real missing-data tasks."""
   report: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -594,23 +609,23 @@ def evaluate_talent_benchmark(
     report["pretrained_weights_off"] = _eval_tabfm_variant(
         pretrained_model, suite, use_weights=False,
         weight_quantile=weight_quantile, weighted_preprocessing=weighted_preprocessing,
-        pad_multiple=pad_multiple,
+        pad_multiple=pad_multiple, label="pretrained_weights_off", verbose=verbose,
     )
     report["pretrained_weights_on"] = _eval_tabfm_variant(
         pretrained_model, suite, use_weights=True,
         weight_quantile=weight_quantile, weighted_preprocessing=weighted_preprocessing,
-        pad_multiple=pad_multiple,
+        pad_multiple=pad_multiple, label="pretrained_weights_on", verbose=verbose,
     )
   if finetuned_model is not None:
     report["finetuned_weights_off"] = _eval_tabfm_variant(
         finetuned_model, suite, use_weights=False,
         weight_quantile=weight_quantile, weighted_preprocessing=weighted_preprocessing,
-        pad_multiple=pad_multiple,
+        pad_multiple=pad_multiple, label="finetuned_weights_off", verbose=verbose,
     )
     report["finetuned_weights_on"] = _eval_tabfm_variant(
         finetuned_model, suite, use_weights=True,
         weight_quantile=weight_quantile, weighted_preprocessing=weighted_preprocessing,
-        pad_multiple=pad_multiple,
+        pad_multiple=pad_multiple, label="finetuned_weights_on", verbose=verbose,
     )
   if include_baselines:
     report["logistic_unweighted"] = _eval_sklearn_variant(suite, "logistic", use_weights=False)
